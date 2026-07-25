@@ -18,6 +18,8 @@ from app.models.audit_log import AuditLog
 from app.routes.audit_log import router as audit_router
 from app.routes.threat_intel import router as threat_router
 from app.models.threat_lookup import ThreatLookup
+from app.models.security_log import SecurityLog
+from app.routes.security_logs import router as security_logs_router
 
 
 # Create all database tables
@@ -34,6 +36,8 @@ app.include_router(alerts_router)
 app.include_router(dashboard_router)
 app.include_router(audit_router) 
 app.include_router(threat_router)
+app.include_router(security_logs_router)
+
 
 @app.get("/")
 def root():
