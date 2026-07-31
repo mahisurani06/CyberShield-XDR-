@@ -4,6 +4,7 @@ from sqlalchemy.orm import Session
 from app.database.database import get_db
 from app.auth.oauth2 import get_current_user
 from app.models.user import User
+from app.services.dashboard_service import get_threat_summary
 
 router = APIRouter(
     prefix="/dashboard",
@@ -136,3 +137,11 @@ def asset_status_summary(
         "online": online,
         "offline": offline
     }
+
+@router.get("/threats")
+def threat_summary(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user)
+):
+
+    return get_threat_summary(db)

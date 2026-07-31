@@ -20,7 +20,10 @@ from app.routes.threat_intel import router as threat_router
 from app.models.threat_lookup import ThreatLookup
 from app.models.security_log import SecurityLog
 from app.routes.security_logs import router as security_logs_router
-
+from app.models.mitre_mapping import MitreMapping
+from app.routes import mitre
+from app.models.threat_lookup import ThreatLookup
+from app.routes import threats
 
 # Create all database tables
 Base.metadata.create_all(bind=engine)
@@ -37,7 +40,8 @@ app.include_router(dashboard_router)
 app.include_router(audit_router) 
 app.include_router(threat_router)
 app.include_router(security_logs_router)
-
+app.include_router(mitre.router)
+app.include_router(threats.router)
 
 @app.get("/")
 def root():

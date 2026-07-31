@@ -17,6 +17,15 @@ class ThreatLookup(Base):
 
     risk_score = Column(Integer, nullable=False)
 
+    # type of indicator
+    indicator_type = Column(String, nullable=True)
+
+    # threat source
+    source = Column(String, nullable=True)
+
+    # short details
+    description = Column(String, nullable=True)
+
     searched_at = Column(
         DateTime(timezone=True),
         server_default=func.now()

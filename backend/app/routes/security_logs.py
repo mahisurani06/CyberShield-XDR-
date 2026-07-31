@@ -4,6 +4,9 @@ from sqlalchemy.orm import Session
 from app.database.database import get_db
 from app.auth.oauth2 import get_current_user
 from app.models.user import User
+from app.models.alert import Alert 
+from app.services.detection_engine import analyze_log
+from app.services.correlation_engine import correlate_failed_logins
 
 from app.models.security_log import SecurityLog
 from app.schemas.security_log import (
@@ -40,6 +43,11 @@ def ingest_log(
     db.commit()
     db.refresh(new_log)
 
+    # Detection Engine
+    analyze_log(db, new_log)
+
+    # Correlation Engine
+    correlate_failed_logins(db, new_log.ip_address)
     return new_log
 
 @router.get("/", response_model=list[SecurityLogResponse])

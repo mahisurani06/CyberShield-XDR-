@@ -20,3 +20,17 @@ class Alert(Base):
     asset_id = Column(Integer, ForeignKey("assets.id"))
 
     asset = relationship("Asset")
+
+    incident_id = Column(
+       Integer,
+       ForeignKey("incidents.id"),
+       nullable=True
+   )
+
+    incident = relationship("Incident")
+ 
+    mitre_tactic = Column(String, nullable=True)
+
+    mitre_technique_id = Column(String, nullable=True)
+
+    mitre_technique_name = Column(String, nullable=True)

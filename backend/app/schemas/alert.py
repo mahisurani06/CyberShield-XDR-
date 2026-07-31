@@ -23,5 +23,10 @@ class AlertResponse(BaseModel):
     status: str
     asset_id: int
 
+     # MITRE details
+    mitre_tactic: str | None = None
+    mitre_technique_id: str | None = None
+    mitre_technique_name: str | None = None
+
     class Config:
         from_attributes = True
