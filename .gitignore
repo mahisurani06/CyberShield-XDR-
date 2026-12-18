@@ -1,17 +1,31 @@
+
 # Python
 __pycache__/
-*.pyc
+*.py[cod]
+*.pyo
 venv/
+.venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
 
-# Environment variables
+# Environment variables and secrets
 .env
+.env.*
+!.env.example
 backend/.env
 
 # Node
 node_modules/
+dist/
+*.tsbuildinfo
 
 # VS Code
 .vscode/
 
 # Logs
 *.log
+
+# OS
+.DS_Store
+Thumbs.db

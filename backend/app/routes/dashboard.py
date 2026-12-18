@@ -5,6 +5,8 @@ from app.database.database import get_db
 from app.auth.oauth2 import get_current_user
 from app.models.user import User
 from app.services.dashboard_service import get_threat_summary
+from app.models.ioc import IOC
+from app.services.live_dashboard_service import get_live_dashboard
 
 router = APIRouter(
     prefix="/dashboard",
@@ -145,3 +147,61 @@ def threat_summary(
 ):
 
     return get_threat_summary(db)
+
+@router.get("/iocs")
+def ioc_summary(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user)
+):
+    total = db.query(IOC).count()
+
+    ip = db.query(IOC).filter(
+        IOC.indicator_type == "IP"
+    ).count()
+
+    domain = db.query(IOC).filter(
+        IOC.indicator_type == "Domain"
+    ).count()
+
+    file_hash = db.query(IOC).filter(
+        IOC.indicator_type == "Hash"
+    ).count()
+
+    email = db.query(IOC).filter(
+        IOC.indicator_type == "Email"
+    ).count()
+
+    return {
+        "total": total,
+        "ip": ip,
+        "domain": domain,
+        "hash": file_hash,
+        "email": email
+    }
+
+@router.get("/iocs/top")
+def top_iocs(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user)
+):
+    top = (
+        db.query(IOC)
+        .order_by(IOC.risk_score.desc())
+        .limit(5)
+        .all()
+    )
+
+    return [
+        {
+            "indicator": ioc.indicator,
+            "type": ioc.indicator_type,
+            "risk_level": ioc.risk_level,
+            "risk_score": ioc.risk_score,
+            "source": ioc.source
+        }
+        for ioc in top
+    ]
+
+@router.get("/live")
+def live_dashboard(db: Session = Depends(get_db)):
+    return get_live_dashboard(db)

@@ -1,0 +1,420 @@
+import unittest
+import importlib
+import os
+from datetime import datetime
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+from sqlalchemy.orm import configure_mappers
+
+from app.core import config
+from app.models.response_action import ResponseAction
+from app.models.response_action_execution import ResponseActionExecution
+from app.services.provider_identity import ProviderIdentityValidationError
+from app.schemas.response_execution import ProviderResult
+from app.services.response_worker import ResponseWorker
+
+
+class Query:
+    def __init__(self, value):
+        self.value = value
+
+    def join(self, *args):
+        return self
+
+    def filter(self, *args):
+        return self
+
+    def order_by(self, *args):
+        return self
+
+    def first(self):
+        if isinstance(self.value, list):
+            return self.value[0] if self.value else None
+        return self.value
+
+    def count(self):
+        return len(self.value) if isinstance(self.value, list) else 0
+
+    def all(self):
+        return self.value
+
+
+class Result:
+    def __init__(self, rowcount=1):
+        self.rowcount = rowcount
+
+
+class Session:
+    def __init__(self, action, incident, rowcounts=None):
+        self.action = action
+        self.incident = incident
+        self.attempts = []
+        self.audit_logs = []
+        self.commits = 0
+        self.rowcounts = list(rowcounts or [1, 1])
+
+    def query(self, model):
+        if model is ResponseAction:
+            return Query(self.action)
+        if model is ResponseActionExecution:
+            return Query(self.attempts)
+        return Query(self.incident)
+
+    def execute(self, statement):
+        rowcount = self.rowcounts.pop(0) if self.rowcounts else 1
+        if rowcount == 1 and self.action.status == "APPROVED":
+            self.action.status = "RUNNING"
+        return Result(rowcount)
+
+    def add(self, item):
+        if isinstance(item, ResponseActionExecution):
+            self.attempts.append(item)
+        else:
+            self.audit_logs.append(item)
+
+    def commit(self):
+        self.commits += 1
+
+    def rollback(self):
+        return None
+
+    def refresh(self, item):
+        if isinstance(item, ResponseActionExecution):
+            item.id = 1
+
+
+class Provider:
+    provider_name = "mock"
+    provider_type = "mock"
+
+    def __init__(self):
+        self.calls = 0
+        self.last_attempt_id = None
+
+    def supports(self, action_type):
+        return True
+
+    def execute(self, request):
+        self.calls += 1
+        self.last_attempt_id = request.execution_attempt_id
+        now = datetime.utcnow()
+        return ProviderResult(
+            success=True,
+            provider_name="mock",
+            provider_type="mock",
+            provider_correlation_id=request.execution_attempt_id,
+            provider_status="SIMULATED",
+            message="simulated",
+            started_at=now,
+            completed_at=now,
+            dry_run=True,
+            outcome_known=True,
+        )
+
+
+class Registry:
+    def __init__(self, provider):
+        self.provider = provider
+
+    def validate_action(self, provider_name, action_type):
+        return self.provider
+
+
+def approved_action():
+    return ResponseAction(
+        id=1,
+        incident_id=2,
+        action_type="ESCALATE",
+        status="APPROVED",
+        requested_by="analyst@example.com",
+        approved_by="admin@example.com",
+        approved_at=datetime.utcnow(),
+        target_asset_id=3,
+        target_value="endpoint-3",
+        idempotency_key="worker-test",
+    )
+
+
+class ResponseWorkerTests(unittest.TestCase):
+    def setUp(self):
+        self.broadcast = patch(
+            "app.services.response_worker.manager.broadcast",
+            new_callable=AsyncMock,
+        ).start()
+        self.addCleanup(patch.stopall)
+
+    def test_claim_persists_attempt_and_running_state(self):
+        action = approved_action()
+        db = Session(action, SimpleNamespace(id=2, status="Open", asset_id=3))
+        worker = ResponseWorker(
+            session_factory=lambda: db,
+            registry=Registry(Provider()),
+            worker_id="worker-a",
+        )
+
+        attempt = worker.claim_next(db)
+
+        self.assertIsNotNone(attempt)
+        self.assertEqual("RUNNING", action.status)
+        self.assertEqual("CLAIMED", attempt.status)
+        self.assertEqual("worker-a", attempt.worker_id)
+        self.assertEqual("mock", attempt.provider_name)
+        self.assertEqual("mock", attempt.provider_type)
+        self.assertTrue(attempt.execution_attempt_id)
+        self.assertEqual(1, db.commits)
+        self.broadcast.assert_awaited_once()
+
+    def test_losing_claim_does_not_create_attempt(self):
+        action = approved_action()
+        db = Session(action, SimpleNamespace(id=2, status="Open"), [0])
+        worker = ResponseWorker(
+            session_factory=lambda: db,
+            registry=Registry(Provider()),
+            worker_id="worker-b",
+        )
+
+        attempt = worker.claim_next(db)
+
+        self.assertIsNone(attempt)
+        self.assertEqual("APPROVED", action.status)
+        self.assertEqual([], db.attempts)
+        self.broadcast.assert_not_awaited()
+
+    def test_worker_executes_claimed_attempt_and_uses_durable_id(self):
+        action = approved_action()
+        db = Session(action, SimpleNamespace(id=2, status="Open", asset_id=3))
+        provider = Provider()
+        worker = ResponseWorker(
+            session_factory=lambda: db,
+            registry=Registry(provider),
+            worker_id="worker-c",
+        )
+        attempt = worker.claim_next(db)
+
+        worker.execute_attempt(db, attempt)
+
+        self.assertEqual("SUCCEEDED", action.status)
+        self.assertEqual(1, provider.calls)
+        self.assertEqual(
+            attempt.execution_attempt_id,
+            provider.last_attempt_id,
+        )
+
+    def test_isolation_identity_failure_never_invokes_provider(self):
+        action = approved_action()
+        action.action_type = "REQUEST_ISOLATION"
+        db = Session(action, SimpleNamespace(id=2, status="Open", asset_id=3))
+        provider = Provider()
+        worker = ResponseWorker(
+            session_factory=lambda: db,
+            registry=Registry(provider),
+            worker_id="worker-identity-failure",
+        )
+        attempt = worker.claim_next(db)
+
+        with patch(
+            "app.services.response_worker.validate_provider_identity",
+            side_effect=ProviderIdentityValidationError(
+                "Provider identity is stale"
+            ),
+        ):
+            worker.execute_attempt(db, attempt)
+
+        self.assertEqual("FAILED", action.status)
+        self.assertEqual(0, provider.calls)
+        self.assertEqual("INVALID_TARGET", attempt.error_code)
+        self.assertIn("provider_invoked=false", db.audit_logs[-1].details)
+
+    def test_isolation_valid_identity_preserves_mock_execution(self):
+        action = approved_action()
+        action.action_type = "REQUEST_ISOLATION"
+        action.provider_name = "mde"
+        action.provider_tenant_or_environment = "tenant-a"
+        action.external_machine_id = "machine-1"
+        action.identity_mapping_id = 10
+        action.identity_version = 1
+        db = Session(action, SimpleNamespace(id=2, status="Open", asset_id=3))
+        provider = Provider()
+        worker = ResponseWorker(
+            session_factory=lambda: db,
+            registry=Registry(provider),
+            worker_id="worker-identity-valid",
+        )
+        attempt = worker.claim_next(db)
+
+        with patch(
+            "app.services.response_worker.validate_provider_identity",
+            return_value=object(),
+        ):
+            worker.execute_attempt(db, attempt)
+
+        self.assertEqual("SUCCEEDED", action.status)
+        self.assertEqual(1, provider.calls)
+
+    def test_stale_worker_cannot_finalize_after_lease_is_lost(self):
+        action = approved_action()
+        db = Session(action, SimpleNamespace(id=2, status="Open"), [1, 0])
+        provider = Provider()
+        worker = ResponseWorker(
+            session_factory=lambda: db,
+            registry=Registry(provider),
+            worker_id="worker-d",
+        )
+        attempt = worker.claim_next(db)
+
+        worker.execute_attempt(db, attempt)
+
+        self.assertEqual("RUNNING", action.status)
+        self.assertEqual(1, provider.calls)
+
+    def test_missing_provider_name_recovery_is_uncertain_and_not_requeued(self):
+        action = approved_action()
+        action.status = "RUNNING"
+        attempt = ResponseActionExecution(
+            id=4,
+            response_action_id=action.id,
+            attempt_number=1,
+            execution_attempt_id="missing-provider",
+            worker_id="worker-old",
+            status="RUNNING",
+            lease_expires_at=datetime(2020, 1, 1),
+            last_heartbeat_at=datetime(2020, 1, 1),
+            provider_name=None,
+        )
+        db = Session(action, SimpleNamespace(id=2, status="Open"), [1])
+        db.attempts.append(attempt)
+        worker = ResponseWorker(
+            session_factory=lambda: db,
+            registry=Registry(Provider()),
+            worker_id="worker-new",
+        )
+
+        recovered = worker.recover_expired_attempts(db)
+
+        self.assertEqual(0, recovered)
+        self.assertEqual("RUNNING", action.status)
+        self.assertEqual("UNCERTAIN", attempt.status)
+        self.assertFalse(attempt.outcome_known)
+        self.assertFalse(attempt.retryable)
+
+    def test_expired_claimed_attempt_is_safely_requeued(self):
+        action = approved_action()
+        action.status = "RUNNING"
+        attempt = ResponseActionExecution(
+            id=5,
+            response_action_id=action.id,
+            attempt_number=1,
+            execution_attempt_id="safe-recovery",
+            worker_id="worker-old",
+            status="CLAIMED",
+            lease_expires_at=datetime(2020, 1, 1),
+            last_heartbeat_at=datetime(2020, 1, 1),
+            provider_name="mock",
+            provider_type="mock",
+        )
+        db = Session(action, SimpleNamespace(id=2, status="Open"), [1])
+        db.attempts.append(attempt)
+        worker = ResponseWorker(
+            session_factory=lambda: db,
+            registry=Registry(Provider()),
+            worker_id="worker-new",
+        )
+
+        recovered = worker.recover_expired_attempts(db)
+
+        self.assertEqual(1, recovered)
+        self.assertEqual("APPROVED", action.status)
+        self.assertEqual("FAILED", attempt.status)
+        self.assertTrue(attempt.outcome_known)
+        self.assertTrue(attempt.retryable)
+
+    def test_provider_boundary_refuses_missing_durable_metadata(self):
+        action = approved_action()
+        db = Session(action, SimpleNamespace(id=2, status="Open", asset_id=3))
+        provider = Provider()
+        worker = ResponseWorker(
+            session_factory=lambda: db,
+            registry=Registry(provider),
+            worker_id="worker-missing-provider",
+        )
+        attempt = ResponseActionExecution(
+            id=6,
+            response_action_id=action.id,
+            attempt_number=1,
+            execution_attempt_id="missing-boundary-provider",
+            worker_id="worker-missing-provider",
+            status="CLAIMED",
+            lease_expires_at=datetime.utcnow(),
+            last_heartbeat_at=datetime.utcnow(),
+            provider_name=None,
+        )
+        db.attempts.append(attempt)
+
+        worker.execute_attempt(db, attempt)
+
+        self.assertEqual(0, provider.calls)
+        self.assertEqual("UNCERTAIN", attempt.status)
+        self.assertFalse(attempt.outcome_known)
+        self.assertFalse(attempt.retryable)
+
+    def test_provider_name_and_type_are_durable_before_invocation(self):
+        action = approved_action()
+        db = Session(action, SimpleNamespace(id=2, status="Open", asset_id=3))
+        observed = {}
+
+        class InspectingProvider(Provider):
+            def execute(self, request):
+                observed["provider_name"] = db.attempts[0].provider_name
+                observed["provider_type"] = db.attempts[0].provider_type
+                observed["status"] = db.attempts[0].status
+                return super().execute(request)
+
+        provider = InspectingProvider()
+        worker = ResponseWorker(
+            session_factory=lambda: db,
+            registry=Registry(provider),
+            worker_id="worker-durable-provider",
+        )
+        attempt = worker.claim_next(db)
+
+        worker.execute_attempt(db, attempt)
+
+        self.assertEqual("mock", observed["provider_name"])
+        self.assertEqual("mock", observed["provider_type"])
+        self.assertEqual("RUNNING", observed["status"])
+
+    def test_provider_selection_failure_is_known_and_provider_not_called(self):
+        action = approved_action()
+        db = Session(action, SimpleNamespace(id=2, status="Open", asset_id=3))
+        provider = Provider()
+
+        class FailingRegistry:
+            def validate_action(self, provider_name, action_type):
+                raise ValueError("provider is unavailable")
+
+        worker = ResponseWorker(
+            session_factory=lambda: db,
+            registry=FailingRegistry(),
+            worker_id="worker-provider-selection",
+        )
+        attempt = worker.claim_next(db)
+
+        worker.execute_attempt(db, attempt)
+
+        self.assertEqual(0, provider.calls)
+        self.assertEqual("FAILED", action.status)
+        self.assertEqual("FAILED", attempt.status)
+        self.assertTrue(attempt.outcome_known)
+        self.assertFalse(attempt.retryable)
+
+    def test_worker_imports_models_required_for_orm_relationships(self):
+        configure_mappers()
+
+    def test_worker_configuration_defaults_to_disabled(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("RESPONSE_WORKER_ENABLED", None)
+            reloaded = importlib.reload(config)
+        self.assertFalse(reloaded.RESPONSE_WORKER_ENABLED)
+if __name__ == "__main__":
+    unittest.main()

@@ -1,4 +1,6 @@
 from pydantic import BaseModel
+from pydantic import Field
+from datetime import datetime
 
 
 class IncidentCreate(BaseModel):
@@ -17,6 +19,10 @@ class IncidentUpdate(BaseModel):
     assigned_to: str
 
 
+class IncidentResolve(BaseModel):
+    reason: str = Field(..., max_length=1000)
+
+
 class IncidentResponse(BaseModel):
     id: int
     title: str
@@ -25,6 +31,10 @@ class IncidentResponse(BaseModel):
     status: str
     asset_id: int
     assigned_to: str
+    recommended_action: str | None = None
+    resolved_at: datetime | None = None
+    resolved_by: str | None = None
+    resolution_reason: str | None = None
 
     class Config:
         from_attributes = True

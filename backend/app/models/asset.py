@@ -1,4 +1,5 @@
 from sqlalchemy import Column, Integer, String
+from sqlalchemy.orm import relationship
 
 from app.database.database import Base
 
@@ -19,3 +20,8 @@ class Asset(Base):
     owner = Column(String, nullable=False)
 
     status = Column(String, default="Online")
+
+    provider_identities = relationship(
+        "ProviderIdentity",
+        back_populates="asset",
+    )

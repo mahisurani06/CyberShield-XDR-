@@ -1,9 +1,14 @@
 
 
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 from app.models.asset import Asset 
 from app.models.alert import Alert
-from app.database.database import engine
+from app.database.database import (
+    engine,
+    ensure_response_action_approval_timestamp,
+    ensure_response_action_identity_snapshot,
+)
 from app.models.user import User
 from app.models.incident import Incident
 from app.database.database import Base
@@ -24,11 +29,35 @@ from app.models.mitre_mapping import MitreMapping
 from app.routes import mitre
 from app.models.threat_lookup import ThreatLookup
 from app.routes import threats
+from app.models.response_playbook import ResponsePlaybook
+from app.models.response_action import ResponseAction
+from app.models.response_action_execution import ResponseActionExecution
+from app.models.provider_identity import ProviderIdentity
+from app.routes import playbooks
+from app.routes.ioc import router as ioc_router
+from app.routes.websocket import router as websocket_router
+from app.routes.threat_feed import router as threat_feed_router
+from app.routes.analytics import router as analytics_router
+from app.routes.response_actions import router as response_actions_router
+from app.routes.analytics import router as analytics_router
 
 # Create all database tables
 Base.metadata.create_all(bind=engine)
+ensure_response_action_approval_timestamp(engine)
+ensure_response_action_identity_snapshot(engine)
 
 app = FastAPI(title="CyberShield XDR API")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 app.include_router(auth_router)
 app.include_router(users_router)
@@ -42,6 +71,13 @@ app.include_router(threat_router)
 app.include_router(security_logs_router)
 app.include_router(mitre.router)
 app.include_router(threats.router)
+app.include_router(playbooks.router)
+app.include_router(ioc_router)
+app.include_router(websocket_router)
+app.include_router(threat_feed_router)
+app.include_router(analytics_router)
+app.include_router(analytics_router)
+app.include_router(response_actions_router)
 
 @app.get("/")
 def root():

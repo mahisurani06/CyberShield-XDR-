@@ -8,7 +8,8 @@ def create_audit_log(
     user_email: str,
     action: str,
     module: str,
-    details: str
+    details: str,
+    commit: bool = True
 ):
     log = AuditLog(
         user_email=user_email,
@@ -18,4 +19,5 @@ def create_audit_log(
     )
 
     db.add(log)
-    db.commit()
+    if commit:
+        db.commit()

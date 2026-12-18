@@ -1,6 +1,8 @@
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
+import asyncio
 
+from app.services.websocket_manager import manager
 from app.database.database import get_db
 from app.auth.oauth2 import get_current_user
 from app.models.user import User
@@ -42,6 +44,18 @@ def ingest_log(
     db.add(new_log)
     db.commit()
     db.refresh(new_log)
+
+    asyncio.run(
+      manager.broadcast(
+        {
+            "type": "log",
+            "hostname": new_log.hostname,
+            "ip_address": new_log.ip_address,
+            "severity": new_log.severity,
+            "message": new_log.message
+        }
+    ) 
+)
 
     # Detection Engine
     analyze_log(db, new_log)
