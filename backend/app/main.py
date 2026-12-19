@@ -39,7 +39,6 @@ from app.routes.websocket import router as websocket_router
 from app.routes.threat_feed import router as threat_feed_router
 from app.routes.analytics import router as analytics_router
 from app.routes.response_actions import router as response_actions_router
-from app.routes.analytics import router as analytics_router
 
 # Create all database tables
 Base.metadata.create_all(bind=engine)
@@ -75,7 +74,6 @@ app.include_router(playbooks.router)
 app.include_router(ioc_router)
 app.include_router(websocket_router)
 app.include_router(threat_feed_router)
-app.include_router(analytics_router)
 app.include_router(analytics_router)
 app.include_router(response_actions_router)
 
