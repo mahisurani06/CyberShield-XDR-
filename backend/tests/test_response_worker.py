@@ -1,6 +1,7 @@
 import unittest
 import importlib
 import os
+import threading
 from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -53,6 +54,7 @@ class Session:
         self.audit_logs = []
         self.commits = 0
         self.rowcounts = list(rowcounts or [1, 1])
+        self.close_count = 0
 
     def query(self, model):
         if model is ResponseAction:
@@ -82,6 +84,9 @@ class Session:
     def refresh(self, item):
         if isinstance(item, ResponseActionExecution):
             item.id = 1
+
+    def close(self):
+        self.close_count += 1
 
 
 class Provider:
@@ -267,6 +272,253 @@ class ResponseWorkerTests(unittest.TestCase):
 
         self.assertEqual("RUNNING", action.status)
         self.assertEqual(1, provider.calls)
+
+    def test_provider_execution_periodically_renews_lease(self):
+        action = approved_action()
+        incident = SimpleNamespace(id=2, status="Open", asset_id=3)
+        db = Session(action, incident)
+        heartbeat_sessions = []
+        two_heartbeats = threading.Event()
+
+        class HeartbeatSession(Session):
+            def execute(self, statement):
+                result = super().execute(statement)
+                heartbeat_sessions.append(self)
+                if len(heartbeat_sessions) >= 2:
+                    two_heartbeats.set()
+                return result
+
+        class SlowProvider(Provider):
+            def execute(self, request):
+                if not two_heartbeats.wait(timeout=2):
+                    raise AssertionError("Expected periodic lease heartbeats")
+                return super().execute(request)
+
+        worker = ResponseWorker(
+            session_factory=lambda: HeartbeatSession(action, incident),
+            registry=Registry(SlowProvider()),
+            worker_id="worker-periodic-heartbeat",
+        )
+        attempt = worker.claim_next(db)
+
+        with patch(
+            "app.services.response_worker."
+            "RESPONSE_WORKER_HEARTBEAT_INTERVAL_SECONDS",
+            0.01,
+        ):
+            worker.execute_attempt(db, attempt)
+
+        self.assertGreaterEqual(len(heartbeat_sessions), 2)
+        self.assertTrue(all(session is not db for session in heartbeat_sessions))
+        self.assertTrue(
+            all(session.close_count == 1 for session in heartbeat_sessions)
+        )
+        self.assertEqual("SUCCEEDED", action.status)
+
+    def test_heartbeat_uses_a_separate_session_factory_session(self):
+        action = approved_action()
+        incident = SimpleNamespace(id=2, status="Open", asset_id=3)
+        execution_db = Session(action, incident)
+        heartbeat_called = threading.Event()
+        created_sessions = []
+        heartbeat_sessions = []
+
+        def session_factory():
+            heartbeat_db = Session(action, incident, [1])
+            created_sessions.append(heartbeat_db)
+            return heartbeat_db
+
+        class TrackingWorker(ResponseWorker):
+            def heartbeat(self, db, attempt):
+                heartbeat_sessions.append(db)
+                result = super().heartbeat(db, attempt)
+                heartbeat_called.set()
+                return result
+
+        class WaitingProvider(Provider):
+            def execute(self, request):
+                if not heartbeat_called.wait(timeout=2):
+                    raise AssertionError("Expected a lease heartbeat")
+                return super().execute(request)
+
+        worker = TrackingWorker(
+            session_factory=session_factory,
+            registry=Registry(WaitingProvider()),
+            worker_id="worker-separate-heartbeat-session",
+        )
+        attempt = worker.claim_next(execution_db)
+
+        with patch(
+            "app.services.response_worker."
+            "RESPONSE_WORKER_HEARTBEAT_INTERVAL_SECONDS",
+            0.01,
+        ):
+            worker.execute_attempt(execution_db, attempt)
+
+        self.assertTrue(heartbeat_sessions)
+        self.assertEqual(created_sessions, heartbeat_sessions)
+        self.assertTrue(
+            all(session is not execution_db for session in heartbeat_sessions)
+        )
+        self.assertTrue(
+            all(session.close_count == 1 for session in heartbeat_sessions)
+        )
+
+    def test_heartbeat_stops_after_provider_execution_finishes(self):
+        action = approved_action()
+        incident = SimpleNamespace(id=2, status="Open", asset_id=3)
+        db = Session(action, incident)
+        heartbeat_sessions = []
+
+        def session_factory():
+            heartbeat_sessions.append(Session(action, incident))
+            return heartbeat_sessions[-1]
+
+        worker = ResponseWorker(
+            session_factory=session_factory,
+            registry=Registry(Provider()),
+            worker_id="worker-stop-heartbeat",
+        )
+        attempt = worker.claim_next(db)
+
+        with patch(
+            "app.services.response_worker."
+            "RESPONSE_WORKER_HEARTBEAT_INTERVAL_SECONDS",
+            60,
+        ):
+            worker.execute_attempt(db, attempt)
+
+        self.assertEqual([], heartbeat_sessions)
+        self.assertEqual("SUCCEEDED", action.status)
+
+    def test_heartbeat_session_closes_when_provider_execution_raises(self):
+        action = approved_action()
+        incident = SimpleNamespace(id=2, status="Open", asset_id=3)
+        db = Session(action, incident)
+        heartbeat_called = threading.Event()
+        heartbeat_sessions = []
+
+        def session_factory():
+            heartbeat_db = Session(action, incident, [1])
+            heartbeat_sessions.append(heartbeat_db)
+            return heartbeat_db
+
+        class TrackingWorker(ResponseWorker):
+            def heartbeat(self, heartbeat_db, attempt):
+                result = super().heartbeat(heartbeat_db, attempt)
+                heartbeat_called.set()
+                return result
+
+        class RaisingProvider(Provider):
+            def execute(self, request):
+                self.calls += 1
+                if not heartbeat_called.wait(timeout=2):
+                    raise AssertionError("Expected a lease heartbeat")
+                raise RuntimeError("provider execution failed")
+
+        worker = TrackingWorker(
+            session_factory=session_factory,
+            registry=Registry(RaisingProvider()),
+            worker_id="worker-provider-exception",
+        )
+        attempt = worker.claim_next(db)
+
+        with patch(
+            "app.services.response_worker."
+            "RESPONSE_WORKER_HEARTBEAT_INTERVAL_SECONDS",
+            0.01,
+        ):
+            worker.execute_attempt(db, attempt)
+
+        self.assertEqual(1, worker.registry.provider.calls)
+        self.assertTrue(heartbeat_sessions)
+        self.assertTrue(
+            all(session.close_count == 1 for session in heartbeat_sessions)
+        )
+        self.assertEqual("UNCERTAIN", attempt.status)
+
+    def test_heartbeat_failure_is_logged_without_interrupting_provider(self):
+        action = approved_action()
+        incident = SimpleNamespace(id=2, status="Open", asset_id=3)
+        db = Session(action, incident)
+        heartbeat_db = Session(action, incident, [1])
+        heartbeat_started = threading.Event()
+
+        class FailingHeartbeatWorker(ResponseWorker):
+            def heartbeat(self, heartbeat_session, attempt):
+                heartbeat_started.set()
+                raise RuntimeError("heartbeat database failure")
+
+        class WaitingProvider(Provider):
+            def execute(self, request):
+                if not heartbeat_started.wait(timeout=2):
+                    raise AssertionError("Expected a lease heartbeat")
+                return super().execute(request)
+
+        worker = FailingHeartbeatWorker(
+            session_factory=lambda: heartbeat_db,
+            registry=Registry(WaitingProvider()),
+            worker_id="worker-heartbeat-failure",
+        )
+        attempt = worker.claim_next(db)
+
+        with patch(
+            "app.services.response_worker."
+            "RESPONSE_WORKER_HEARTBEAT_INTERVAL_SECONDS",
+            0.01,
+        ):
+            with self.assertLogs(
+                "app.services.response_worker",
+                level="ERROR",
+            ) as logged:
+                worker.execute_attempt(db, attempt)
+
+        self.assertEqual(1, worker.registry.provider.calls)
+        self.assertEqual("SUCCEEDED", action.status)
+        self.assertEqual(1, heartbeat_db.close_count)
+        self.assertIn("Response worker heartbeat failed", logged.output[0])
+        self.assertIn("heartbeat database failure", logged.output[0])
+
+    def test_lost_heartbeat_lease_prevents_stale_worker_finalization(self):
+        action = approved_action()
+        incident = SimpleNamespace(id=2, status="Open", asset_id=3)
+        db = Session(action, incident, [1, 0])
+        heartbeat_attempted = threading.Event()
+
+        class LostLeaseSession(Session):
+            def execute(self, statement):
+                heartbeat_attempted.set()
+                return Result(rowcount=0)
+
+        heartbeat_db = LostLeaseSession(action, incident)
+
+        class WaitingProvider(Provider):
+            def execute(self, request):
+                if not heartbeat_attempted.wait(timeout=2):
+                    raise AssertionError("Expected a lease heartbeat attempt")
+                return super().execute(request)
+
+        provider = WaitingProvider()
+        worker = ResponseWorker(
+            session_factory=lambda: heartbeat_db,
+            registry=Registry(provider),
+            worker_id="worker-lost-heartbeat-lease",
+        )
+        attempt = worker.claim_next(db)
+        audit_log_count = len(db.audit_logs)
+
+        with patch(
+            "app.services.response_worker."
+            "RESPONSE_WORKER_HEARTBEAT_INTERVAL_SECONDS",
+            0.01,
+        ):
+            worker.execute_attempt(db, attempt)
+
+        self.assertEqual(1, provider.calls)
+        self.assertEqual("RUNNING", action.status)
+        self.assertEqual("RUNNING", attempt.status)
+        self.assertEqual(audit_log_count, len(db.audit_logs))
+        self.assertEqual(1, heartbeat_db.close_count)
 
     def test_missing_provider_name_recovery_is_uncertain_and_not_requeued(self):
         action = approved_action()

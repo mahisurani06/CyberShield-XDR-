@@ -2,6 +2,8 @@ import asyncio
 import logging
 import signal
 import socket
+import threading
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from uuid import uuid4
 
@@ -17,6 +19,7 @@ from app.core.config import (
     RESPONSE_RECOVERY_ENABLED,
     RESPONSE_WORKER_ENABLED,
     RESPONSE_WORKER_BATCH_SIZE,
+    RESPONSE_WORKER_HEARTBEAT_INTERVAL_SECONDS,
     RESPONSE_WORKER_LEASE_SECONDS,
     RESPONSE_WORKER_POLL_INTERVAL_SECONDS,
 )
@@ -57,6 +60,12 @@ from app.utils.audit import create_audit_log
 
 logger = logging.getLogger(__name__)
 SYSTEM_ACTOR = "response-worker"
+
+
+@dataclass(frozen=True)
+class _HeartbeatAttempt:
+    id: int
+    execution_attempt_id: str
 
 
 class ResponseWorker:
@@ -152,7 +161,7 @@ class ResponseWorker:
     def heartbeat(
         self,
         db: Session,
-        attempt: ResponseActionExecution,
+        attempt: ResponseActionExecution | _HeartbeatAttempt,
     ) -> bool:
         now = datetime.utcnow()
         result = db.execute(
@@ -177,6 +186,39 @@ class ResponseWorker:
             return False
         db.commit()
         return True
+
+    def _heartbeat_while_executing(
+        self,
+        attempt: _HeartbeatAttempt,
+        stop_event: threading.Event,
+    ) -> None:
+        while not stop_event.wait(
+            RESPONSE_WORKER_HEARTBEAT_INTERVAL_SECONDS
+        ):
+            heartbeat_db = None
+            try:
+                heartbeat_db = self.session_factory()
+                if not self.heartbeat(heartbeat_db, attempt):
+                    stop_event.set()
+                    return
+            except Exception:
+                logger.exception(
+                    "Response worker heartbeat failed for attempt %s",
+                    attempt.execution_attempt_id,
+                )
+                stop_event.set()
+                return
+            finally:
+                if heartbeat_db is not None:
+                    try:
+                        heartbeat_db.close()
+                    except Exception:
+                        logger.exception(
+                            "Failed to close response worker heartbeat "
+                            "session for attempt %s",
+                            attempt.execution_attempt_id,
+                        )
+                        stop_event.set()
 
     def _owns_lease(
         self,
@@ -344,7 +386,22 @@ class ResponseWorker:
                     request_correlation_id=f"response-action-{action.id}",
                     timeout_seconds=RESPONSE_PROVIDER_TIMEOUT_SECONDS,
                 )
-                provider_result = provider.execute(request)
+                heartbeat_stop = threading.Event()
+                heartbeat_attempt = _HeartbeatAttempt(
+                    id=attempt.id,
+                    execution_attempt_id=attempt.execution_attempt_id,
+                )
+                heartbeat_thread = threading.Thread(
+                    target=self._heartbeat_while_executing,
+                    args=(heartbeat_attempt, heartbeat_stop),
+                    daemon=True,
+                )
+                heartbeat_thread.start()
+                try:
+                    provider_result = provider.execute(request)
+                finally:
+                    heartbeat_stop.set()
+                    heartbeat_thread.join()
         except ProviderIdentityValidationError as error:
             provider_result = self._identity_failure_result(
                 started_at,
