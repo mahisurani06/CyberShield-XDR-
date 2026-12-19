@@ -2,7 +2,7 @@ import unittest
 import importlib
 import os
 import threading
-from datetime import datetime
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -13,6 +13,7 @@ from app.models.response_action import ResponseAction
 from app.models.response_action_execution import ResponseActionExecution
 from app.services.provider_identity import ProviderIdentityValidationError
 from app.schemas.response_execution import ProviderResult
+from app.services.response_providers import ProviderExecutionTimeout
 from app.services.response_worker import ResponseWorker
 
 
@@ -55,6 +56,7 @@ class Session:
         self.commits = 0
         self.rowcounts = list(rowcounts or [1, 1])
         self.close_count = 0
+        self.executed_statements = []
 
     def query(self, model):
         if model is ResponseAction:
@@ -64,6 +66,7 @@ class Session:
         return Query(self.incident)
 
     def execute(self, statement):
+        self.executed_statements.append(statement)
         rowcount = self.rowcounts.pop(0) if self.rowcounts else 1
         if rowcount == 1 and self.action.status == "APPROVED":
             self.action.status = "RUNNING"
@@ -259,7 +262,7 @@ class ResponseWorkerTests(unittest.TestCase):
 
     def test_stale_worker_cannot_finalize_after_lease_is_lost(self):
         action = approved_action()
-        db = Session(action, SimpleNamespace(id=2, status="Open"), [1, 0])
+        db = Session(action, SimpleNamespace(id=2, status="Open"), [1, 1, 1, 0])
         provider = Provider()
         worker = ResponseWorker(
             session_factory=lambda: db,
@@ -272,6 +275,276 @@ class ResponseWorkerTests(unittest.TestCase):
 
         self.assertEqual("RUNNING", action.status)
         self.assertEqual(1, provider.calls)
+
+    def test_provider_timeout_persists_uncertain_attempt_and_audit(self):
+        action = approved_action()
+        db = Session(action, SimpleNamespace(id=2, status="Open", asset_id=3))
+
+        class TimingOutProvider(Provider):
+            def execute(self, request):
+                self.calls += 1
+                raise ProviderExecutionTimeout()
+
+        provider = TimingOutProvider()
+        worker = ResponseWorker(
+            session_factory=lambda: db,
+            registry=Registry(provider),
+            worker_id="worker-provider-timeout",
+        )
+        attempt = worker.claim_next(db)
+
+        worker.execute_attempt(db, attempt)
+
+        self.assertEqual(1, provider.calls)
+        self.assertEqual("RUNNING", action.status)
+        self.assertEqual("UNCERTAIN", attempt.status)
+        self.assertEqual("TIMEOUT", attempt.error_code)
+        self.assertFalse(attempt.outcome_known)
+        self.assertFalse(attempt.retryable)
+        self.assertIsNone(attempt.completed_at)
+        self.assertEqual(
+            "Response action execution outcome uncertain",
+            db.audit_logs[-1].action,
+        )
+
+    def test_value_error_during_heartbeat_cleanup_is_unknown_after_invocation(self):
+        action = approved_action()
+        db = Session(action, SimpleNamespace(id=2, status="Open", asset_id=3))
+        provider = Provider()
+        worker = ResponseWorker(
+            session_factory=lambda: db,
+            registry=Registry(provider),
+            worker_id="worker-cleanup-value-error",
+        )
+        attempt = worker.claim_next(db)
+        original_join = threading.Thread.join
+
+        def join_then_raise(thread, timeout=None):
+            original_join(thread, timeout)
+            raise ValueError("heartbeat cleanup failed")
+
+        with patch.object(threading.Thread, "join", new=join_then_raise):
+            worker.execute_attempt(db, attempt)
+
+        self.assertEqual(1, provider.calls)
+        self.assertEqual("RUNNING", action.status)
+        self.assertEqual("UNCERTAIN", attempt.status)
+        self.assertEqual("UNKNOWN_OUTCOME", attempt.error_code)
+        self.assertFalse(attempt.outcome_known)
+        self.assertFalse(attempt.retryable)
+        self.assertIsNone(attempt.completed_at)
+        self.assertEqual(
+            "Response action execution outcome uncertain",
+            db.audit_logs[-1].action,
+        )
+
+    def test_identity_validation_error_during_cleanup_is_unknown_after_invocation(self):
+        action = approved_action()
+        db = Session(action, SimpleNamespace(id=2, status="Open", asset_id=3))
+        provider = Provider()
+        worker = ResponseWorker(
+            session_factory=lambda: db,
+            registry=Registry(provider),
+            worker_id="worker-identity-cleanup-error",
+        )
+        attempt = worker.claim_next(db)
+        original_join = threading.Thread.join
+
+        def join_then_raise(thread, timeout=None):
+            original_join(thread, timeout)
+            raise ProviderIdentityValidationError("cleanup failed")
+
+        with patch.object(threading.Thread, "join", new=join_then_raise):
+            worker.execute_attempt(db, attempt)
+
+        self.assertEqual(1, provider.calls)
+        self.assertEqual("RUNNING", action.status)
+        self.assertEqual("UNCERTAIN", attempt.status)
+        self.assertEqual("UNKNOWN_OUTCOME", attempt.error_code)
+        self.assertFalse(attempt.outcome_known)
+        self.assertFalse(attempt.retryable)
+        self.assertIsNone(attempt.completed_at)
+
+    def test_generic_cleanup_exception_preserves_provider_identity(self):
+        action = approved_action()
+        db = Session(action, SimpleNamespace(id=2, status="Open", asset_id=3))
+
+        class NamedProvider(Provider):
+            provider_name = "custom-provider"
+            provider_type = "custom"
+
+        provider = NamedProvider()
+        worker = ResponseWorker(
+            session_factory=lambda: db,
+            registry=Registry(provider),
+            worker_id="worker-generic-cleanup-error",
+        )
+        attempt = worker.claim_next(db)
+        original_join = threading.Thread.join
+
+        def join_then_raise(thread, timeout=None):
+            original_join(thread, timeout)
+            raise RuntimeError("cleanup failed")
+
+        with patch.object(threading.Thread, "join", new=join_then_raise):
+            worker.execute_attempt(db, attempt)
+
+        self.assertEqual(1, provider.calls)
+        self.assertEqual("RUNNING", action.status)
+        self.assertEqual("UNCERTAIN", attempt.status)
+        self.assertEqual("UNKNOWN_OUTCOME", attempt.error_code)
+        self.assertEqual("custom-provider", attempt.provider_name)
+        self.assertEqual("custom", attempt.provider_type)
+        self.assertFalse(attempt.outcome_known)
+        self.assertFalse(attempt.retryable)
+        self.assertIsNone(attempt.completed_at)
+
+    def test_expired_claimed_attempt_is_not_transitioned_or_invoked(self):
+        action = approved_action()
+        db = Session(action, SimpleNamespace(id=2, status="Open"), [1, 0])
+        provider = Provider()
+        worker = ResponseWorker(
+            session_factory=lambda: db,
+            registry=Registry(provider),
+            worker_id="worker-expired-claim",
+        )
+        attempt = worker.claim_next(db)
+        attempt.lease_expires_at = datetime(2020, 1, 1)
+        audit_count = len(db.audit_logs)
+
+        worker.execute_attempt(db, attempt)
+
+        self.assertEqual(0, provider.calls)
+        self.assertEqual("RUNNING", action.status)
+        self.assertEqual("CLAIMED", attempt.status)
+        self.assertEqual(audit_count, len(db.audit_logs))
+
+        transition = db.executed_statements[1]
+        where = str(transition.whereclause)
+        for field in (
+            "id",
+            "execution_attempt_id",
+            "worker_id",
+            "status",
+            "lease_expires_at",
+        ):
+            self.assertIn(f"response_action_executions.{field}", where)
+        params = transition.compile().params
+        self.assertIn(attempt.execution_attempt_id, params.values())
+        self.assertIn(worker.worker_id, params.values())
+        self.assertIn("CLAIMED", params.values())
+
+    def test_claimed_to_running_transition_extends_lease(self):
+        action = approved_action()
+        db = Session(action, SimpleNamespace(id=2, status="Open", asset_id=3))
+        worker = ResponseWorker(
+            session_factory=lambda: db,
+            registry=Registry(Provider()),
+            worker_id="worker-extended-lease",
+        )
+        attempt = worker.claim_next(db)
+
+        worker.execute_attempt(db, attempt)
+
+        transition = db.executed_statements[1]
+        self.assertIn("lease_expires_at=", str(transition))
+        datetime_values = [
+            value
+            for value in transition.compile().params.values()
+            if isinstance(value, datetime)
+        ]
+        self.assertEqual(
+            timedelta(seconds=config.RESPONSE_WORKER_LEASE_SECONDS),
+            max(datetime_values) - min(datetime_values),
+        )
+
+    def test_failed_pre_invocation_heartbeat_prevents_provider_execution(self):
+        action = approved_action()
+        incident = SimpleNamespace(id=2, status="Open", asset_id=3)
+        db = Session(action, incident)
+        heartbeat_db = Session(action, incident, [0])
+        provider = Provider()
+        worker = ResponseWorker(
+            session_factory=lambda: heartbeat_db,
+            registry=Registry(provider),
+            worker_id="worker-failed-pre-invocation-heartbeat",
+        )
+        attempt = worker.claim_next(db)
+        audit_count = len(db.audit_logs)
+
+        with patch.object(threading.Thread, "start") as thread_start:
+            worker.execute_attempt(db, attempt)
+
+        self.assertEqual(0, provider.calls)
+        self.assertEqual("RUNNING", action.status)
+        self.assertEqual("RUNNING", attempt.status)
+        self.assertIsNone(attempt.result)
+        self.assertIsNone(attempt.error_code)
+        self.assertIsNone(attempt.completed_at)
+        self.assertEqual(audit_count, len(db.audit_logs))
+        thread_start.assert_not_called()
+        self.assertEqual(1, heartbeat_db.close_count)
+
+    def test_timeout_lease_loss_prevents_uncertain_finalization_and_audit(self):
+        action = approved_action()
+        db = Session(action, SimpleNamespace(id=2, status="Open"), [1, 1, 1, 0])
+
+        class TimingOutProvider(Provider):
+            def execute(self, request):
+                self.calls += 1
+                raise ProviderExecutionTimeout()
+
+        provider = TimingOutProvider()
+        worker = ResponseWorker(
+            session_factory=lambda: db,
+            registry=Registry(provider),
+            worker_id="worker-timeout-lost-lease",
+        )
+        attempt = worker.claim_next(db)
+        audit_count = len(db.audit_logs)
+
+        worker.execute_attempt(db, attempt)
+
+        self.assertEqual(1, provider.calls)
+        self.assertEqual("RUNNING", action.status)
+        self.assertEqual("RUNNING", attempt.status)
+        self.assertIsNone(attempt.result)
+        self.assertIsNone(attempt.error_code)
+        self.assertEqual(audit_count, len(db.audit_logs))
+
+    def test_expired_running_timeout_is_not_requeued(self):
+        action = approved_action()
+        action.status = "RUNNING"
+        attempt = ResponseActionExecution(
+            id=7,
+            response_action_id=action.id,
+            attempt_number=1,
+            execution_attempt_id="timed-out-attempt",
+            worker_id="worker-timeout-recovery",
+            status="RUNNING",
+            lease_expires_at=datetime(2020, 1, 1),
+            last_heartbeat_at=datetime(2020, 1, 1),
+            provider_name="mock",
+            provider_type="mock",
+            error_code="TIMEOUT",
+            outcome_known=False,
+            retryable=False,
+        )
+        db = Session(action, SimpleNamespace(id=2, status="Open"), [1])
+        db.attempts.append(attempt)
+        worker = ResponseWorker(
+            session_factory=lambda: db,
+            registry=Registry(Provider()),
+            worker_id="worker-timeout-recovery",
+        )
+
+        recovered = worker.recover_expired_attempts(db)
+
+        self.assertEqual(0, recovered)
+        self.assertEqual("RUNNING", action.status)
+        self.assertEqual("UNCERTAIN", attempt.status)
+        self.assertFalse(attempt.outcome_known)
+        self.assertFalse(attempt.retryable)
 
     def test_provider_execution_periodically_renews_lease(self):
         action = approved_action()
@@ -388,7 +661,8 @@ class ResponseWorkerTests(unittest.TestCase):
         ):
             worker.execute_attempt(db, attempt)
 
-        self.assertEqual([], heartbeat_sessions)
+        self.assertEqual(1, len(heartbeat_sessions))
+        self.assertEqual(1, heartbeat_sessions[0].close_count)
         self.assertEqual("SUCCEEDED", action.status)
 
     def test_heartbeat_session_closes_when_provider_execution_raises(self):
@@ -441,11 +715,23 @@ class ResponseWorkerTests(unittest.TestCase):
         action = approved_action()
         incident = SimpleNamespace(id=2, status="Open", asset_id=3)
         db = Session(action, incident)
-        heartbeat_db = Session(action, incident, [1])
         heartbeat_started = threading.Event()
+        heartbeat_sessions = []
+
+        def session_factory():
+            heartbeat_db = Session(action, incident, [1])
+            heartbeat_sessions.append(heartbeat_db)
+            return heartbeat_db
 
         class FailingHeartbeatWorker(ResponseWorker):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.heartbeat_calls = 0
+
             def heartbeat(self, heartbeat_session, attempt):
+                self.heartbeat_calls += 1
+                if self.heartbeat_calls == 1:
+                    return super().heartbeat(heartbeat_session, attempt)
                 heartbeat_started.set()
                 raise RuntimeError("heartbeat database failure")
 
@@ -456,7 +742,7 @@ class ResponseWorkerTests(unittest.TestCase):
                 return super().execute(request)
 
         worker = FailingHeartbeatWorker(
-            session_factory=lambda: heartbeat_db,
+            session_factory=session_factory,
             registry=Registry(WaitingProvider()),
             worker_id="worker-heartbeat-failure",
         )
@@ -475,22 +761,34 @@ class ResponseWorkerTests(unittest.TestCase):
 
         self.assertEqual(1, worker.registry.provider.calls)
         self.assertEqual("SUCCEEDED", action.status)
-        self.assertEqual(1, heartbeat_db.close_count)
+        self.assertEqual(2, len(heartbeat_sessions))
+        self.assertTrue(
+            all(session.close_count == 1 for session in heartbeat_sessions)
+        )
         self.assertIn("Response worker heartbeat failed", logged.output[0])
         self.assertIn("heartbeat database failure", logged.output[0])
 
     def test_lost_heartbeat_lease_prevents_stale_worker_finalization(self):
         action = approved_action()
         incident = SimpleNamespace(id=2, status="Open", asset_id=3)
-        db = Session(action, incident, [1, 0])
         heartbeat_attempted = threading.Event()
+        heartbeat_calls = [0]
+        heartbeat_sessions = []
 
         class LostLeaseSession(Session):
             def execute(self, statement):
+                heartbeat_calls[0] += 1
+                if heartbeat_calls[0] == 1:
+                    return Result(rowcount=1)
                 heartbeat_attempted.set()
                 return Result(rowcount=0)
 
-        heartbeat_db = LostLeaseSession(action, incident)
+        def session_factory():
+            heartbeat_db = LostLeaseSession(action, incident)
+            heartbeat_sessions.append(heartbeat_db)
+            return heartbeat_db
+
+        db = Session(action, incident, [1, 1, 0])
 
         class WaitingProvider(Provider):
             def execute(self, request):
@@ -500,7 +798,7 @@ class ResponseWorkerTests(unittest.TestCase):
 
         provider = WaitingProvider()
         worker = ResponseWorker(
-            session_factory=lambda: heartbeat_db,
+            session_factory=session_factory,
             registry=Registry(provider),
             worker_id="worker-lost-heartbeat-lease",
         )
@@ -518,7 +816,10 @@ class ResponseWorkerTests(unittest.TestCase):
         self.assertEqual("RUNNING", action.status)
         self.assertEqual("RUNNING", attempt.status)
         self.assertEqual(audit_log_count, len(db.audit_logs))
-        self.assertEqual(1, heartbeat_db.close_count)
+        self.assertEqual(2, len(heartbeat_sessions))
+        self.assertTrue(
+            all(session.close_count == 1 for session in heartbeat_sessions)
+        )
 
     def test_missing_provider_name_recovery_is_uncertain_and_not_requeued(self):
         action = approved_action()

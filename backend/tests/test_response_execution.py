@@ -9,7 +9,10 @@ from fastapi import HTTPException
 from app.models.response_action import ResponseAction
 from app.schemas.response_execution import ProviderResult
 from app.services.response_execution import execute_response_action
-from app.services.response_providers import ResponseProviderRegistry
+from app.services.response_providers import (
+    ProviderExecutionTimeout,
+    ResponseProviderRegistry,
+)
 
 
 class Query:
@@ -155,6 +158,66 @@ class ResponseExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(executed.completed_at)
         self.assertEqual("simulated failure", executed.error_message)
         self.assertEqual(1, provider.calls)
+
+    async def test_timeout_and_provider_exception_remain_uncertain_and_nonretryable(self):
+        for error, error_code in (
+            (ProviderExecutionTimeout(), "TIMEOUT"),
+            (ValueError("provider failed after invocation"), "UNKNOWN_OUTCOME"),
+        ):
+            with self.subTest(error_code=error_code):
+                action = approved_action()
+                incident = SimpleNamespace(id=2, status="Open")
+                db = Session(action, incident)
+
+                class FailingProvider(Provider):
+                    def execute(self, request):
+                        self.calls += 1
+                        raise error
+
+                provider = FailingProvider(self.result())
+                registry = ResponseProviderRegistry()
+                registry.register(provider)
+
+                executed = await execute_response_action(
+                    action.id,
+                    db,
+                    SimpleNamespace(
+                        email="admin@example.com",
+                        role="admin",
+                    ),
+                    registry,
+                )
+
+                self.assertEqual("RUNNING", executed.status)
+                self.assertIsNone(executed.completed_at)
+                self.assertIsNotNone(executed.error_message)
+                self.assertEqual(1, provider.calls)
+                result = json.loads(executed.result)
+                self.assertEqual(error_code, result["error_code"])
+                self.assertFalse(result["outcome_known"])
+                self.assertFalse(result["retryable"])
+                self.assertIsNone(result["completed_at"])
+                self.assertEqual("mock", result["provider_name"])
+                self.assertEqual("mock", result["provider_type"])
+                self.assertTrue(result["dry_run"])
+                self.assertEqual(
+                    "Response action execution outcome uncertain",
+                    db.audit[-1].action,
+                )
+
+                with self.assertRaises(HTTPException) as second_attempt:
+                    await execute_response_action(
+                        action.id,
+                        db,
+                        SimpleNamespace(
+                            email="admin@example.com",
+                            role="admin",
+                        ),
+                        registry,
+                    )
+
+                self.assertEqual(409, second_attempt.exception.status_code)
+                self.assertEqual(1, provider.calls)
 
     async def test_only_approved_actions_execute(self):
         for state in ("REQUESTED", "REJECTED", "RUNNING", "SUCCEEDED", "FAILED"):

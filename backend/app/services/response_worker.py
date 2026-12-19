@@ -8,6 +8,7 @@ from datetime import datetime, timedelta
 from uuid import uuid4
 
 from sqlalchemy import update
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import (
@@ -40,6 +41,8 @@ from app.services.provider_identity import (
     ProviderIdentityValidationError,
     validate_provider_identity,
 )
+from app.services.provider_results import create_unknown_provider_result
+from app.services.response_providers import ProviderExecutionTimeout
 from app.services.response_action_state import (
     EXECUTABLE_STATUS,
     EXECUTION_CLAIMED_STATUS,
@@ -187,6 +190,81 @@ class ResponseWorker:
         db.commit()
         return True
 
+    def _renew_before_execution(
+        self,
+        attempt: _HeartbeatAttempt,
+    ) -> bool:
+        heartbeat_db = None
+        renewed = False
+        try:
+            heartbeat_db = self.session_factory()
+            renewed = self.heartbeat(heartbeat_db, attempt)
+        except Exception:
+            logger.exception(
+                "Response worker pre-invocation heartbeat failed for attempt %s",
+                attempt.execution_attempt_id,
+            )
+            renewed = False
+        finally:
+            if heartbeat_db is not None:
+                try:
+                    heartbeat_db.close()
+                except Exception:
+                    logger.exception(
+                        "Could not close pre-invocation heartbeat session "
+                        "for attempt %s",
+                        attempt.execution_attempt_id,
+                    )
+                    renewed = False
+        return renewed
+
+    def _start_attempt(
+        self,
+        db: Session,
+        attempt: ResponseActionExecution,
+        provider_type: str | None = None,
+    ) -> bool:
+        now = datetime.utcnow()
+        lease_expires_at = now + timedelta(
+            seconds=RESPONSE_WORKER_LEASE_SECONDS
+        )
+        statement = update(ResponseActionExecution).where(
+            ResponseActionExecution.id == attempt.id,
+            ResponseActionExecution.execution_attempt_id
+            == attempt.execution_attempt_id,
+            ResponseActionExecution.worker_id == self.worker_id,
+            ResponseActionExecution.status == EXECUTION_CLAIMED_STATUS,
+            ResponseActionExecution.lease_expires_at >= now,
+        ).values(
+            status=RUNNING_STATUS,
+            started_at=now,
+            last_heartbeat_at=now,
+            lease_expires_at=lease_expires_at,
+        )
+        if provider_type is not None:
+            statement = statement.values(provider_type=provider_type)
+        try:
+            result = db.execute(statement)
+            if result.rowcount != 1:
+                db.rollback()
+                return False
+            db.commit()
+        except SQLAlchemyError:
+            db.rollback()
+            logger.exception(
+                "Could not start response execution attempt %s",
+                attempt.execution_attempt_id,
+            )
+            return False
+
+        attempt.status = RUNNING_STATUS
+        attempt.started_at = now
+        attempt.last_heartbeat_at = now
+        attempt.lease_expires_at = lease_expires_at
+        if provider_type is not None:
+            attempt.provider_type = provider_type
+        return True
+
     def _heartbeat_while_executing(
         self,
         attempt: _HeartbeatAttempt,
@@ -312,8 +390,8 @@ class ResponseWorker:
             raise ValueError("Response action not found for execution attempt")
 
         started_at = datetime.utcnow()
-        attempt.started_at = started_at
-        attempt.last_heartbeat_at = started_at
+        provider_invoked = False
+        attempt_started = False
         try:
             incident = db.query(Incident).filter(
                 Incident.id == action.incident_id
@@ -362,9 +440,6 @@ class ResponseWorker:
                     provider_name,
                     action.action_type,
                 )
-                attempt.provider_type = provider.provider_type
-                attempt.status = RUNNING_STATUS
-                db.commit()
                 request = ResponseExecutionRequest(
                     response_action_id=action.id,
                     incident_id=action.incident_id,
@@ -386,41 +461,118 @@ class ResponseWorker:
                     request_correlation_id=f"response-action-{action.id}",
                     timeout_seconds=RESPONSE_PROVIDER_TIMEOUT_SECONDS,
                 )
-                heartbeat_stop = threading.Event()
+                invoked_provider_name = provider.provider_name
+                invoked_provider_type = provider.provider_type
                 heartbeat_attempt = _HeartbeatAttempt(
                     id=attempt.id,
                     execution_attempt_id=attempt.execution_attempt_id,
                 )
+                if not self._start_attempt(
+                    db,
+                    attempt,
+                    provider_type=invoked_provider_type,
+                ):
+                    return action
+                attempt_started = True
+                heartbeat_stop = threading.Event()
                 heartbeat_thread = threading.Thread(
                     target=self._heartbeat_while_executing,
                     args=(heartbeat_attempt, heartbeat_stop),
                     daemon=True,
                 )
+                if not self._renew_before_execution(heartbeat_attempt):
+                    return action
+                provider_started_at = datetime.utcnow()
                 heartbeat_thread.start()
+                provider_invoked = True
                 try:
                     provider_result = provider.execute(request)
+                except ProviderExecutionTimeout:
+                    provider_result = create_unknown_provider_result(
+                        request,
+                        invoked_provider_name,
+                        invoked_provider_type,
+                        provider_started_at,
+                        ProviderErrorCode.TIMEOUT,
+                        "Provider execution timed out; the action outcome is unknown",
+                    )
+                except Exception:
+                    provider_result = create_unknown_provider_result(
+                        request,
+                        invoked_provider_name,
+                        invoked_provider_type,
+                        provider_started_at,
+                        ProviderErrorCode.UNKNOWN_OUTCOME,
+                        "Provider execution failed; the action outcome is unknown",
+                    )
                 finally:
                     heartbeat_stop.set()
                     heartbeat_thread.join()
         except ProviderIdentityValidationError as error:
-            provider_result = self._identity_failure_result(
-                started_at,
-                str(error),
-            )
+            if provider_invoked:
+                provider_result = create_unknown_provider_result(
+                    request,
+                    invoked_provider_name,
+                    invoked_provider_type,
+                    provider_started_at,
+                    ProviderErrorCode.UNKNOWN_OUTCOME,
+                    (
+                        "Provider execution outcome is unknown: "
+                        f"{str(error)[:1000]}"
+                    ),
+                )
+            else:
+                provider_result = self._identity_failure_result(
+                    started_at,
+                    str(error),
+                )
         except ValueError as error:
-            provider_result = self._failure_result(
-                started_at,
-                ProviderErrorCode.PROVIDER_UNAVAILABLE,
-                str(error)[:1000],
-                True,
-            )
+            if provider_invoked:
+                provider_result = create_unknown_provider_result(
+                    request,
+                    invoked_provider_name,
+                    invoked_provider_type,
+                    provider_started_at,
+                    ProviderErrorCode.UNKNOWN_OUTCOME,
+                    (
+                        "Provider execution outcome is unknown: "
+                        f"{str(error)[:1000]}"
+                    ),
+                )
+            else:
+                provider_result = self._failure_result(
+                    started_at,
+                    ProviderErrorCode.PROVIDER_UNAVAILABLE,
+                    str(error)[:1000],
+                    True,
+                )
         except Exception as error:
-            provider_result = self._failure_result(
-                started_at,
-                ProviderErrorCode.UNKNOWN_OUTCOME,
-                str(error)[:1000],
-                False,
-            )
+            if provider_invoked:
+                provider_result = create_unknown_provider_result(
+                    request,
+                    invoked_provider_name,
+                    invoked_provider_type,
+                    provider_started_at,
+                    ProviderErrorCode.UNKNOWN_OUTCOME,
+                    (
+                        "Provider execution outcome is unknown: "
+                        f"{str(error)[:1000]}"
+                    ),
+                )
+            else:
+                provider_result = self._failure_result(
+                    started_at,
+                    ProviderErrorCode.UNKNOWN_OUTCOME,
+                    str(error)[:1000],
+                    False,
+                )
+
+        if not attempt_started:
+            if not self._start_attempt(db, attempt):
+                return action
+
+        if not self._owns_lease(db, attempt):
+            return action
 
         attempt.provider_name = provider_result.provider_name
         attempt.provider_type = provider_result.provider_type
@@ -437,21 +589,25 @@ class ResponseWorker:
             None if provider_result.success else _safe_error(provider_result)
         )
         attempt.completed_at = provider_result.completed_at
-        provider_invoked = provider_result.provider_type != "identity-validation"
-
-        if attempt.status != RUNNING_STATUS:
-            attempt.status = RUNNING_STATUS
-            db.commit()
 
         if not provider_result.outcome_known:
-            if not self._owns_lease(db, attempt):
-                return action
             attempt.status = EXECUTION_UNCERTAIN_STATUS
+            create_audit_log(
+                db=db,
+                user_email=SYSTEM_ACTOR,
+                action="Response action execution outcome uncertain",
+                module="response_actions",
+                details=(
+                    f"action_id={action.id}; attempt_id="
+                    f"{attempt.execution_attempt_id}; status={attempt.status}; "
+                    f"provider_invoked={str(provider_invoked).lower()}; "
+                    f"error_category={attempt.error_code or 'NONE'}"
+                ),
+                commit=False,
+            )
             db.commit()
             return action
 
-        if not self._owns_lease(db, attempt):
-            return action
         action.status = (
             SUCCEEDED_STATUS if provider_result.success else FAILED_STATUS
         )

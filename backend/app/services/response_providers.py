@@ -6,7 +6,20 @@ from app.schemas.response_execution import (
 )
 
 
+class ProviderExecutionTimeout(Exception):
+    """Raised when a provider deadline expires and the outcome is unknown.
+
+    This does not imply that an external operation was cancelled.
+    """
+
+
 class ResponseProvider(ABC):
+    """Synchronous providers must bound blocking I/O by request timeout.
+
+    Raise ProviderExecutionTimeout if the operation's outcome cannot be
+    established before the deadline.
+    """
+
     @property
     @abstractmethod
     def provider_name(self) -> str:

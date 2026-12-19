@@ -31,8 +31,10 @@ from app.services.response_action_state import (
     ensure_executable,
 )
 from app.services.response_providers import (
+    ProviderExecutionTimeout,
     ResponseProviderRegistry,
 )
+from app.services.provider_results import create_unknown_provider_result
 from app.services.websocket_manager import manager
 from app.utils.audit import create_audit_log
 
@@ -290,7 +292,6 @@ async def execute_response_action(
                 request_correlation_id=f"response-action-{action.id}",
                 timeout_seconds=RESPONSE_PROVIDER_TIMEOUT_SECONDS,
             )
-            provider_result = provider.execute(request)
         except Exception:
             provider_result = _failure_result(
                 action,
@@ -298,19 +299,48 @@ async def execute_response_action(
                 ProviderErrorCode.PROVIDER_UNAVAILABLE,
                 "Response provider execution failed",
             )
+        else:
+            provider_started_at = datetime.utcnow()
+            try:
+                provider_result = provider.execute(request)
+            except ProviderExecutionTimeout:
+                provider_result = create_unknown_provider_result(
+                    request,
+                    provider.provider_name,
+                    provider.provider_type,
+                    provider_started_at,
+                    ProviderErrorCode.TIMEOUT,
+                    "Provider execution timed out; the action outcome is unknown",
+                )
+            except Exception:
+                provider_result = create_unknown_provider_result(
+                    request,
+                    provider.provider_name,
+                    provider.provider_type,
+                    provider_started_at,
+                    ProviderErrorCode.UNKNOWN_OUTCOME,
+                    "Provider execution failed; the action outcome is unknown",
+                )
 
-    action.status = (
-        SUCCEEDED_STATUS if provider_result.success else FAILED_STATUS
-    )
-    action.completed_at = provider_result.completed_at or datetime.utcnow()
+    if provider_result.outcome_known:
+        action.status = (
+            SUCCEEDED_STATUS if provider_result.success else FAILED_STATUS
+        )
+        action.completed_at = (
+            provider_result.completed_at or datetime.utcnow()
+        )
+        audit_action = (
+            "Response action execution succeeded"
+            if provider_result.success
+            else "Response action execution failed"
+        )
+    else:
+        action.status = RUNNING_STATUS
+        action.completed_at = None
+        audit_action = "Response action execution outcome uncertain"
     action.result = _serialize_result(provider_result)
     action.error_message = (
         None if provider_result.success else _safe_error(provider_result)
-    )
-    audit_action = (
-        "Response action execution succeeded"
-        if provider_result.success
-        else "Response action execution failed"
     )
     create_audit_log(
         db=db,
