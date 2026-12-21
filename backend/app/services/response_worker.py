@@ -71,6 +71,14 @@ class _HeartbeatAttempt:
     execution_attempt_id: str
 
 
+@dataclass(frozen=True)
+class _RecoveryCandidate:
+    id: int
+    response_action_id: int
+    execution_attempt_id: str
+    worker_id: str
+
+
 class ResponseWorker:
     def __init__(
         self,
@@ -108,6 +116,8 @@ class ResponseWorker:
             ).provider_type
         except ValueError:
             provider_type = None
+        # This conditional parent update locks the action before the new
+        # execution attempt is inserted below.
         claimed = db.execute(
             update(ResponseAction)
             .where(
@@ -320,6 +330,135 @@ class ResponseWorker:
             db.rollback()
             return False
         return True
+
+    def _lock_recovery_candidate(
+        self,
+        db: Session,
+        candidate: _RecoveryCandidate,
+    ) -> tuple[ResponseAction | None, ResponseActionExecution | None]:
+        action = (
+            db.query(ResponseAction)
+            .filter(ResponseAction.id == candidate.response_action_id)
+            .with_for_update()
+            .populate_existing()
+            .first()
+        )
+        if action is None:
+            return None, None
+
+        attempt = (
+            db.query(ResponseActionExecution)
+            .filter(
+                ResponseActionExecution.id == candidate.id,
+                ResponseActionExecution.response_action_id
+                == candidate.response_action_id,
+                ResponseActionExecution.execution_attempt_id
+                == candidate.execution_attempt_id,
+                ResponseActionExecution.worker_id == candidate.worker_id,
+            )
+            .with_for_update()
+            .populate_existing()
+            .first()
+        )
+        return action, attempt
+
+    def _recover_expired_candidate(
+        self,
+        db: Session,
+        candidate: _RecoveryCandidate,
+    ) -> bool:
+        with db.begin_nested() as candidate_transaction:
+            action, attempt = self._lock_recovery_candidate(db, candidate)
+            if (
+                action is None
+                or attempt is None
+                or action.status != RUNNING_STATUS
+                or attempt.status
+                not in {EXECUTION_CLAIMED_STATUS, RUNNING_STATUS}
+                or attempt.lease_expires_at >= datetime.utcnow()
+                or attempt.completed_at is not None
+                or attempt.outcome_known
+                or attempt.retryable
+            ):
+                candidate_transaction.rollback()
+                return False
+
+            now = datetime.utcnow()
+            requeue = (
+                attempt.status == EXECUTION_CLAIMED_STATUS
+                and attempt.provider_name is not None
+                and attempt.attempt_number < RESPONSE_MAX_ATTEMPTS
+            )
+            next_status = (
+                EXECUTION_FAILED_STATUS
+                if requeue
+                else EXECUTION_UNCERTAIN_STATUS
+            )
+            transition = (
+                update(ResponseActionExecution)
+                .where(
+                    ResponseActionExecution.id == candidate.id,
+                    ResponseActionExecution.response_action_id
+                    == candidate.response_action_id,
+                    ResponseActionExecution.execution_attempt_id
+                    == candidate.execution_attempt_id,
+                    ResponseActionExecution.worker_id == candidate.worker_id,
+                    ResponseActionExecution.status == attempt.status,
+                    ResponseActionExecution.lease_expires_at < now,
+                    ResponseActionExecution.outcome_known.is_(False),
+                    ResponseActionExecution.retryable.is_(False),
+                    ResponseActionExecution.completed_at.is_(None),
+                    ResponseActionExecution.provider_name
+                    == attempt.provider_name,
+                    ResponseActionExecution.attempt_number
+                    == attempt.attempt_number,
+                )
+                .values(
+                    status=next_status,
+                    outcome_known=requeue,
+                    retryable=requeue,
+                )
+                .execution_options(synchronize_session=False)
+            )
+            if db.execute(transition).rowcount != 1:
+                candidate_transaction.rollback()
+                return False
+
+            attempt.status = next_status
+            attempt.outcome_known = requeue
+            attempt.retryable = requeue
+            if requeue:
+                action.status = EXECUTABLE_STATUS
+                action.error_message = "Pre-invocation worker lease expired"
+                action.completed_at = None
+                create_audit_log(
+                    db=db,
+                    user_email=SYSTEM_ACTOR,
+                    action="Response action execution recovery attempted",
+                    module="response_actions",
+                    details=(
+                        f"action_id={action.id}; attempt_id="
+                        f"{attempt.execution_attempt_id}; recovery=requeued"
+                    ),
+                    commit=False,
+                )
+            else:
+                create_audit_log(
+                    db=db,
+                    user_email=SYSTEM_ACTOR,
+                    action="Response action execution recovery deferred",
+                    module="response_actions",
+                    details=(
+                        f"action_id={action.id}; attempt_id="
+                        f"{attempt.execution_attempt_id}; recovery=uncertain"
+                    ),
+                    commit=False,
+                )
+
+        # Recovery commits each accepted transition. This method therefore
+        # requires the clean, worker-owned session used by run_once().
+        db.commit()
+        return requeue
 
     def _broadcast(self, action: ResponseAction) -> None:
         try:
@@ -571,6 +710,16 @@ class ResponseWorker:
             if not self._start_attempt(db, attempt):
                 return action
 
+        persisted_action = (
+            db.query(ResponseAction)
+            .filter(ResponseAction.id == attempt.response_action_id)
+            .with_for_update()
+            .populate_existing()
+            .first()
+        )
+        if persisted_action is None:
+            return action
+        action = persisted_action
         if not self._owns_lease(db, attempt):
             return action
 
@@ -641,61 +790,35 @@ class ResponseWorker:
         return action
 
     def recover_expired_attempts(self, db: Session) -> int:
+        """Recover attempts using savepoints for candidates that lose races.
+
+        Call with a clean worker-owned session: successful transitions commit
+        the session, while skipped candidates roll back only their savepoint.
+        """
         if not RESPONSE_RECOVERY_ENABLED:
             return 0
-        now = datetime.utcnow()
-        stale_attempts = db.query(ResponseActionExecution).filter(
-            ResponseActionExecution.status.in_(
-                {EXECUTION_CLAIMED_STATUS, RUNNING_STATUS}
-            ),
-            ResponseActionExecution.lease_expires_at < now,
-        ).all()
+        if db.new or db.dirty or db.deleted:
+            raise RuntimeError(
+                "Response attempt recovery requires a clean worker session"
+            )
+        candidates = [
+            _RecoveryCandidate(
+                id=attempt.id,
+                response_action_id=attempt.response_action_id,
+                execution_attempt_id=attempt.execution_attempt_id,
+                worker_id=attempt.worker_id,
+            )
+            for attempt in db.query(ResponseActionExecution).filter(
+                ResponseActionExecution.status.in_(
+                    {EXECUTION_CLAIMED_STATUS, RUNNING_STATUS}
+                ),
+                ResponseActionExecution.lease_expires_at < datetime.utcnow(),
+            ).all()
+        ]
         recovered = 0
-        for attempt in stale_attempts:
-            action = db.query(ResponseAction).filter(
-                ResponseAction.id == attempt.response_action_id
-            ).first()
-            if action is None:
-                continue
-            if (
-                attempt.status == EXECUTION_CLAIMED_STATUS
-                and attempt.provider_name is not None
-                and attempt.attempt_number < RESPONSE_MAX_ATTEMPTS
-            ):
-                attempt.status = EXECUTION_FAILED_STATUS
-                attempt.outcome_known = True
-                attempt.retryable = True
-                action.status = EXECUTABLE_STATUS
-                action.error_message = "Pre-invocation worker lease expired"
-                action.completed_at = None
-                create_audit_log(
-                    db=db,
-                    user_email=SYSTEM_ACTOR,
-                    action="Response action execution recovery attempted",
-                    module="response_actions",
-                    details=(
-                        f"action_id={action.id}; attempt_id="
-                        f"{attempt.execution_attempt_id}; recovery=requeued"
-                    ),
-                    commit=False,
-                )
+        for candidate in candidates:
+            if self._recover_expired_candidate(db, candidate):
                 recovered += 1
-            else:
-                attempt.status = EXECUTION_UNCERTAIN_STATUS
-                attempt.outcome_known = False
-                attempt.retryable = False
-                create_audit_log(
-                    db=db,
-                    user_email=SYSTEM_ACTOR,
-                    action="Response action execution recovery deferred",
-                    module="response_actions",
-                    details=(
-                        f"action_id={action.id}; attempt_id="
-                        f"{attempt.execution_attempt_id}; recovery=uncertain"
-                    ),
-                    commit=False,
-                )
-            db.commit()
         return recovered
 
     def run_once(self) -> int:

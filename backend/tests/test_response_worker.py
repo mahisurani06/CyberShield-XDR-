@@ -18,8 +18,10 @@ from app.services.response_worker import ResponseWorker
 
 
 class Query:
-    def __init__(self, value):
+    def __init__(self, value, model=None, lock_order=None):
         self.value = value
+        self.model = model
+        self.lock_order = lock_order
 
     def join(self, *args):
         return self
@@ -41,10 +43,43 @@ class Query:
     def all(self):
         return self.value
 
+    def with_for_update(self):
+        if self.lock_order is not None:
+            self.lock_order.append(self.model)
+        return self
+
+    def populate_existing(self):
+        return self
+
 
 class Result:
     def __init__(self, rowcount=1):
         self.rowcount = rowcount
+
+
+class Savepoint:
+    def __init__(self, session):
+        self.session = session
+        self.active = True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        if self.active:
+            if exc_type is None:
+                self.commit()
+            else:
+                self.rollback()
+        return False
+
+    def commit(self):
+        self.active = False
+        self.session.savepoint_commits += 1
+
+    def rollback(self):
+        self.active = False
+        self.session.savepoint_rollbacks += 1
 
 
 class Session:
@@ -53,17 +88,25 @@ class Session:
         self.incident = incident
         self.attempts = []
         self.audit_logs = []
+        self.new = set()
+        self.dirty = set()
+        self.deleted = set()
+        self.pending_work = []
         self.commits = 0
+        self.rollbacks = 0
+        self.savepoint_commits = 0
+        self.savepoint_rollbacks = 0
         self.rowcounts = list(rowcounts or [1, 1])
         self.close_count = 0
         self.executed_statements = []
+        self.lock_order = []
 
     def query(self, model):
         if model is ResponseAction:
-            return Query(self.action)
+            return Query(self.action, model, self.lock_order)
         if model is ResponseActionExecution:
-            return Query(self.attempts)
-        return Query(self.incident)
+            return Query(self.attempts, model, self.lock_order)
+        return Query(self.incident, model, self.lock_order)
 
     def execute(self, statement):
         self.executed_statements.append(statement)
@@ -82,7 +125,11 @@ class Session:
         self.commits += 1
 
     def rollback(self):
-        return None
+        self.rollbacks += 1
+        self.pending_work.clear()
+
+    def begin_nested(self):
+        return Savepoint(self)
 
     def refresh(self, item):
         if isinstance(item, ResponseActionExecution):
@@ -545,6 +592,169 @@ class ResponseWorkerTests(unittest.TestCase):
         self.assertEqual("UNCERTAIN", attempt.status)
         self.assertFalse(attempt.outcome_known)
         self.assertFalse(attempt.retryable)
+
+    def test_recovery_rechecks_lease_renewed_after_candidate_read(self):
+        action = approved_action()
+        action.status = "RUNNING"
+        attempt = ResponseActionExecution(
+            id=8,
+            response_action_id=action.id,
+            attempt_number=1,
+            execution_attempt_id="renewed-after-scan",
+            worker_id="worker-heartbeat",
+            status="RUNNING",
+            lease_expires_at=datetime(2020, 1, 1),
+            last_heartbeat_at=datetime(2020, 1, 1),
+            provider_name="mock",
+            outcome_known=False,
+            retryable=False,
+        )
+        db = Session(action, SimpleNamespace(id=2, status="Open"))
+        db.attempts.append(attempt)
+
+        class HeartbeatBeforeRecoveryLock(ResponseWorker):
+            def _lock_recovery_candidate(self, session, candidate):
+                attempt.lease_expires_at = datetime.utcnow() + timedelta(
+                    minutes=1
+                )
+                return super()._lock_recovery_candidate(session, candidate)
+
+        worker = HeartbeatBeforeRecoveryLock(
+            session_factory=lambda: db,
+            registry=Registry(Provider()),
+            worker_id="worker-recovery",
+        )
+
+        with patch(
+            "app.services.response_worker.RESPONSE_RECOVERY_ENABLED",
+            True,
+        ):
+            recovered = worker.recover_expired_attempts(db)
+
+        self.assertEqual(0, recovered)
+        self.assertEqual("RUNNING", action.status)
+        self.assertEqual("RUNNING", attempt.status)
+        self.assertEqual([], db.audit_logs)
+        self.assertEqual(0, db.commits)
+        self.assertEqual(1, db.savepoint_rollbacks)
+
+    def test_recovery_losing_conditional_update_does_not_mutate_action_or_audit(self):
+        action = approved_action()
+        action.status = "RUNNING"
+        attempt = ResponseActionExecution(
+            id=9,
+            response_action_id=action.id,
+            attempt_number=1,
+            execution_attempt_id="conditional-recovery-race",
+            worker_id="worker-old",
+            status="CLAIMED",
+            lease_expires_at=datetime(2020, 1, 1),
+            last_heartbeat_at=datetime(2020, 1, 1),
+            provider_name="mock",
+            outcome_known=False,
+            retryable=False,
+        )
+        db = Session(action, SimpleNamespace(id=2, status="Open"), [0])
+        db.attempts.append(attempt)
+        db.pending_work.append("unrelated caller work")
+        worker = ResponseWorker(
+            session_factory=lambda: db,
+            registry=Registry(Provider()),
+            worker_id="worker-recovery",
+        )
+
+        with patch(
+            "app.services.response_worker.RESPONSE_RECOVERY_ENABLED",
+            True,
+        ):
+            recovered = worker.recover_expired_attempts(db)
+
+        self.assertEqual(0, recovered)
+        self.assertEqual("RUNNING", action.status)
+        self.assertIsNone(action.error_message)
+        self.assertEqual("CLAIMED", attempt.status)
+        self.assertFalse(attempt.outcome_known)
+        self.assertFalse(attempt.retryable)
+        self.assertEqual([], db.audit_logs)
+        self.assertEqual(0, db.commits)
+        self.assertEqual(1, db.savepoint_rollbacks)
+        self.assertEqual(["unrelated caller work"], db.pending_work)
+        self.assertEqual(0, db.rollbacks)
+
+    def test_recovery_rechecks_attempt_after_reconciliation_wins(self):
+        action = approved_action()
+        action.status = "RUNNING"
+        attempt = ResponseActionExecution(
+            id=10,
+            response_action_id=action.id,
+            attempt_number=1,
+            execution_attempt_id="reconciliation-wins",
+            worker_id="worker-old",
+            status="RUNNING",
+            lease_expires_at=datetime(2020, 1, 1),
+            last_heartbeat_at=datetime(2020, 1, 1),
+            provider_name="mock",
+            outcome_known=False,
+            retryable=False,
+        )
+        db = Session(action, SimpleNamespace(id=2, status="Open"))
+        db.attempts.append(attempt)
+
+        class ReconciliationBeforeRecoveryLock(ResponseWorker):
+            def _lock_recovery_candidate(self, session, candidate):
+                attempt.status = "UNCERTAIN"
+                return super()._lock_recovery_candidate(session, candidate)
+
+        worker = ReconciliationBeforeRecoveryLock(
+            session_factory=lambda: db,
+            registry=Registry(Provider()),
+            worker_id="worker-recovery",
+        )
+
+        with patch(
+            "app.services.response_worker.RESPONSE_RECOVERY_ENABLED",
+            True,
+        ):
+            recovered = worker.recover_expired_attempts(db)
+
+        self.assertEqual(0, recovered)
+        self.assertEqual("RUNNING", action.status)
+        self.assertEqual("UNCERTAIN", attempt.status)
+        self.assertEqual([], db.audit_logs)
+        self.assertEqual(0, db.commits)
+
+    def test_recovery_locks_action_before_execution_attempt(self):
+        action = approved_action()
+        attempt = ResponseActionExecution(
+            id=11,
+            response_action_id=action.id,
+            attempt_number=1,
+            execution_attempt_id="lock-order",
+            worker_id="worker-lock-order",
+            status="RUNNING",
+            lease_expires_at=datetime(2020, 1, 1),
+            last_heartbeat_at=datetime(2020, 1, 1),
+        )
+        db = Session(action, SimpleNamespace(id=2, status="Open"))
+        db.attempts.append(attempt)
+        worker = ResponseWorker(
+            session_factory=lambda: db,
+            registry=Registry(Provider()),
+            worker_id="worker-recovery",
+        )
+        candidate = SimpleNamespace(
+            id=attempt.id,
+            response_action_id=attempt.response_action_id,
+            execution_attempt_id=attempt.execution_attempt_id,
+            worker_id=attempt.worker_id,
+        )
+
+        worker._lock_recovery_candidate(db, candidate)
+
+        self.assertEqual(
+            [ResponseAction, ResponseActionExecution],
+            db.lock_order,
+        )
 
     def test_provider_execution_periodically_renews_lease(self):
         action = approved_action()

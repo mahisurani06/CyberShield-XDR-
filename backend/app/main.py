@@ -8,6 +8,7 @@ from app.database.database import (
     engine,
     ensure_response_action_approval_timestamp,
     ensure_response_action_identity_snapshot,
+    ensure_response_action_reconciliation_schema,
 )
 from app.models.user import User
 from app.models.incident import Incident
@@ -32,6 +33,9 @@ from app.routes import threats
 from app.models.response_playbook import ResponsePlaybook
 from app.models.response_action import ResponseAction
 from app.models.response_action_execution import ResponseActionExecution
+from app.models.response_action_reconciliation import (
+    ResponseActionReconciliation,
+)
 from app.models.provider_identity import ProviderIdentity
 from app.routes import playbooks
 from app.routes.ioc import router as ioc_router
@@ -44,6 +48,7 @@ from app.routes.response_actions import router as response_actions_router
 Base.metadata.create_all(bind=engine)
 ensure_response_action_approval_timestamp(engine)
 ensure_response_action_identity_snapshot(engine)
+ensure_response_action_reconciliation_schema(engine)
 
 app = FastAPI(title="CyberShield XDR API")
 
