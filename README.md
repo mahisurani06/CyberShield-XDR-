@@ -5,7 +5,7 @@
 
 CyberShield-XDR brings security monitoring, threat intelligence, detection engineering, incident management, and response workflows together in one web application. It is designed as a learning and demonstration platform for exploring how modern SOC workflows can be organized.
 
-> **Project status:** The backend test suite completed with **109 passing tests**, and the frontend production build completed successfully in the development environment. These checks do not, by themselves, represent a production security certification or end-to-end validation of every integration.
+> **Project status:** The full backend test suite passed with **174 tests and 114 subtests**, and the frontend production build completed successfully in the development environment. These checks do not, by themselves, represent a production security certification or end-to-end validation of every integration.
 
 ## Overview
 
@@ -199,6 +199,50 @@ This means the example setup defaults to dry-run behavior, enables the mock prov
 
 This project should be treated as a development/demo platform unless it has been independently reviewed, hardened, and validated for your intended operational environment.
 
+## Response reconciliation
+
+Response reconciliation is a backend service-level workflow for documenting an administrator's review when the outcome of a response action cannot be determined reliably. For example, a worker may lose contact while a provider call is in progress; the provider might have applied the action even though the worker did not record a definitive result. Treating that outcome as a normal failure and retrying automatically could apply the action more than once.
+
+Reconciliation is currently implemented in the backend service layer. It is **not exposed through a production API endpoint or frontend workflow**, so it is not currently available as an administrator-facing feature in the application.
+
+### Uncertain executions and decisions
+
+The worker renews execution leases with periodic heartbeats while provider code is running. An expired `RUNNING` attempt is treated as `UNCERTAIN`, not automatically retried. Eligible expired `CLAIMED` attempts may be requeued under the existing pre-invocation recovery policy. Reconciliation itself does not invoke a provider or retry an action. Direct executions without a worker attempt are considered only when their persisted result explicitly records an unknown, non-retryable outcome with no completion timestamp.
+
+An authorized administrator review records one of three decisions:
+
+- **`CONFIRMED_SUCCEEDED`** — the administrator's evidence indicates the response action succeeded.
+- **`CONFIRMED_NO_EFFECT`** — the evidence indicates the action had no effect.
+- **`UNRESOLVED`** — available evidence is insufficient to confirm either result. An unresolved record may be followed by a later review; confirmed decisions are final in the reconciliation history.
+
+These decisions document the review; they do not trigger provider execution or automatic retries.
+
+### Administrator review and audit history
+
+The service verifies that the administrator is persisted and has the administrator role. Each submission requires a decision, a unique submission key, a reason, an evidence type, and at least one evidence reference or evidence detail. The submission key makes identical retries idempotent; reuse with a different request is rejected.
+
+Each reconciliation is appended to the history with a snapshot of the administrator, decision, reason, evidence, linked execution attempt (when present), and relevant prior action/attempt state. Reconciliation records are append-only through the ORM. The audit entry and reconciliation record are created in the caller's transaction; the service does not commit, and callers must roll back if it raises an exception.
+
+### Concurrency and leases
+
+Reconciliation locks the parent response action, execution attempts in ascending ID order, and existing reconciliation records in ascending ID order before validating the persisted history. Attempt creation also serializes through the parent action. This helps prevent reconciliation from racing with new attempts or concurrent history changes.
+
+Heartbeats use separate database sessions and renew a lease only when the worker still owns the matching running attempt. A failed renewal stops further heartbeats, and a final lease-ownership check prevents a stale worker from finalizing an attempt. Reconciliation rejects active leases and conditionally transitions an expired running attempt to `UNCERTAIN`; if the attempt changed before that transition, the reconciliation and audit record are not created.
+
+### Database integrity and migration safeguards
+
+The reconciliation schema declares constraints for valid decisions and older predecessors, plus a composite same-action predecessor foreign key. Unique indexes enforce one history root per action, at most one successor per history record, and unique submission keys. Ordinary indexes support lookup by response action, execution attempt, and administrator.
+
+At startup, the schema initializer backfills missing submission keys and validates existing history before setting up integrity objects. For PostgreSQL, it verifies or creates the required constraints and indexes while holding a `SHARE ROW EXCLUSIVE` table lock through history validation and integrity setup. This lock allows ordinary reads while preventing conflicting writes. Existing PostgreSQL constraints and indexes are checked against their catalog definitions; a same-name object with an unexpected definition causes initialization to fail rather than being silently accepted.
+
+The SQLite initializer validates history and verifies or creates indexes, but it does not retrofit the composite foreign key or check constraints onto an existing SQLite table. Service-level validation remains important for those databases. SQLite behavior also does not provide PostgreSQL's row-level locking guarantees.
+
+### Testing and limitations
+
+Reconciliation tests cover uncertain-outcome handling, administrator and evidence validation, idempotency, append-only history, malformed chains, lease transitions, rollback behavior, and schema/index validation. SQLite-backed tests exercise functional service and migration behavior. PostgreSQL catalog and migration checks use mocked catalog results; **no live PostgreSQL migration or concurrency test has been run**.
+
+This workflow remains service-level only. The reported test results are not a production security certification, and the mocked PostgreSQL tests do not replace integration testing against a PostgreSQL instance.
+
 ## Running tests
 
 From the repository root, activate the backend virtual environment and run:
@@ -208,7 +252,7 @@ cd backend
 python -m pytest tests -v
 ```
 
-**Latest reported local result:** 109 tests passed.
+**Latest reported local result:** 174 tests passed and 114 subtests passed.
 
 ## API documentation
 
@@ -235,7 +279,7 @@ The following checks were completed in the development workspace:
 
 | Check | Result |
 |---|---|
-| Backend automated tests | 109 passed |
+| Backend automated tests | 174 passed; 114 subtests passed |
 | Frontend TypeScript/Vite production build | Successful |
 | Frontend bundle | Build completed; Vite/Rolldown reported a chunk larger than 500 kB |
 | Live MDE provider | Disabled in the example configuration |
